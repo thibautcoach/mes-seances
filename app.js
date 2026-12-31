@@ -30,8 +30,17 @@ const ligne = (table, id) => D[table].find(l => l.id === id);
 const blocs = () => D ? D.bloc.slice().sort((a, b) => a.numero - b.numero) : [];
 const semaines = b => D.semaine.filter(s => s.bloc_id === b.id).sort((a, c) => a.numero - c.numero);
 const semaine = (b, n) => semaines(b).find(s => s.numero === n);
-const seances = (b, n) => D.seance.filter(s => s.bloc_id === b.id && active(s, n)).sort(ordre).map((s, i) => ({ ...s, lettre: String.fromCharCode(65 + i) }));
-const prevus = (seance, n) => D.exercice_prevu.filter(p => p.seance_id === seance.id && active(p, n)).sort(ordre);
+// Une séance ou un exercice retiré par le coach reste visible s'il a été fait : ce qui est fait reste fait
+const faites = (seance, n) => { const w = D.semaine.find(s => s.bloc_id === seance.bloc_id && s.numero === n), s = w && LOC.get(w.id + '|' + seance.id); return s && cochees(s) ? s : null; };
+const seances = (b, n) => D.seance.filter(s => s.bloc_id === b.id && (active(s, n) || faites(s, n))).sort((x, y) => active(y, n) - active(x, n) || ordre(x, y)).map((s, i) => ({ ...s, lettre: String.fromCharCode(65 + i) }));
+const actifs = (seance, n) => D.exercice_prevu.filter(p => p.seance_id === seance.id && active(p, n)).sort(ordre);
+function prevus(seance, n) {
+  const A = actifs(seance, n), s = faites(seance, n); if (!s) return A;
+  const vus = new Set(Object.keys(s.cases).map(k => k.split('|')[0])), faits = new Set(Object.entries(s.cases).filter(([, z]) => z.ok).map(([k]) => k.split('|')[0]));
+  const plus = D.exercice_prevu.filter(p => p.seance_id === seance.id && !active(p, n) && faits.has(p.id));
+  if (!plus.length) return A;
+  return [...A.filter(p => (!s.validee_le || vus.has(p.id)) && !plus.some(q => q.exercice_id === p.exercice_id && q.unite === p.unite)), ...plus].sort(ordre);
+}
 const exercice = p => ligne('exercice', p.exercice_id) || { nom: p.exercice_id, type_charge: 'total', pas_kg: 2.5 };
 const faiteEn = (sem, seance) => LOC.get(sem.id + '|' + seance.id);
 const faite = (sem, seance) => !!faiteEn(sem, seance)?.validee_le;
@@ -62,7 +71,7 @@ function derniereFois(p, s) {
   return (L.filter(x => x.s.seance_id === s.seance_id).at(-1) || L.at(-1))?.S || null;
 }
 function ouvrirSeance(sem, seance) {
-  const s = faiteEn(sem, seance) || { id: uid(), semaine_id: sem.id, seance_id: seance.id, validee_le: null, modifie_le: null, note: '', cases: {}, aEnvoyer: false, connue: false };
+  const s = (e.corr && e.brouillon) || faiteEn(sem, seance) || { id: uid(), semaine_id: sem.id, seance_id: seance.id, validee_le: null, modifie_le: null, note: '', cases: {}, aEnvoyer: false, connue: false };
   prevus(seance, sem.numero).forEach(p => {
     const h = derniereFois(p, s), lest = exercice(p).type_charge === 'lest';
     for (let i = 0; i < p.series; i++) {
@@ -71,10 +80,11 @@ function ouvrirSeance(sem, seance) {
       if (!z.ok && !z.touche) { z.kg = d ? d.kg : lest ? 0 : null; z.rep = d ? d.rep : null; } // proposées tant que le client n'y a pas touché
     }
   });
-  garder(s);
+  if (s !== e.brouillon) garder(s);
   return s;
 }
 function modifier(s) {
+  if (s === e.brouillon) { s.change = true; return; } // une correction n'est gardée qu'une fois enregistrée
   s.modifie_le = suivantDe(s.modifie_le);
   s.aEnvoyer = s.aEnvoyer || s.connue || cochees(s) > 0; // ouvrir une séance sans rien valider n'envoie rien
   delete s.refus;
@@ -92,7 +102,7 @@ async function appel(d) {
   if (!r.ok && r.reessayer) throw new Coupure();
   return r;
 }
-const envoi = s => ({ action: 'enregistrer', id: s.id, semaine_id: s.semaine_id, seance_id: s.seance_id, validee_le: s.validee_le, modifie_le: s.modifie_le, note: s.note || null,
+const envoi = s => ({ action: 'enregistrer', id: s.id, semaine_id: s.semaine_id, seance_id: s.seance_id, validee_le: s.validee_le, modifie_le: s.modifie_le, note: s.note || (s.noteTouchee ? null : undefined), retirees: s.retirees || [],
   series: Object.entries(s.cases).filter(([, z]) => z.ok).map(([k, z]) => { const [p, n] = k.split('|'); return { id: z.id, exercice_prevu_id: p, numero: +n, charge_kg: z.kg, repetitions: z.rep, saisie_le: z.le }; }) });
 const place = id => { const w = ligne('semaine', id), b = w && ligne('bloc', w.bloc_id); return b ? b.numero * 100 + w.numero : 1e9; };
 /** Ce qui attend, dans l'ordre que la base accepte : semaine par semaine, les séances puis la fin de semaine. */
@@ -102,6 +112,15 @@ function file() {
   Object.entries(FINS).forEach(([id, f]) => { if (!f.envoyee && !f.refus) A.push({ f, id, n: place(id), t: '9' }); });
   return A.sort((a, b) => a.n - b.n || (a.t < b.t ? -1 : 1));
 }
+/** Des séances existent dans une semaine : les semaines d'avant sont finies ici, la base doit l'apprendre. */
+function finirAvant(semId) {
+  const w = ligne('semaine', semId); if (!w) return false;
+  const L = semaines(ligne('bloc', w.bloc_id)).filter(x => x.numero < w.numero);
+  L.forEach(x => FINS[x.id] = { le: FINS[x.id]?.le || x.terminee_le || derniereDate(x.id), envoyee: false });
+  ecrire(MOI + 'fins', FINS); return L.length > 0;
+}
+const derniereDate = semId => [...LOC.values()].filter(s => s.semaine_id === semId).map(s => s.modifie_le || '').sort().at(-1) || new Date().toISOString();
+const FERMEE = 'Cette semaine n’est pas encore ouverte.';
 const enAttente = () => [...LOC.values()].some(s => s.aEnvoyer) || Object.values(FINS).some(f => !f.envoyee);
 function planifier(ms) { clearTimeout(minuterie); minuterie = setTimeout(synchroniser, ms); }
 
@@ -109,18 +128,20 @@ async function synchroniser() {
   if (!CODE) return;
   if (occupe) { encore = true; return; }
   occupe = true; clearTimeout(minuterie);
+  const debloques = new Set(); // une seule tentative par semaine et par passage
+  const debloquer = (r, sem) => r.erreur === FERMEE && !debloques.has(sem) && debloques.add(sem) && finirAvant(sem);
   try {
     let q;
     while ((q = file()[0])) {
       if (q.s) {
         const d = envoi(q.s), r = await appel(d), s = LOC.get(q.s.semaine_id + '|' + q.s.seance_id);
-        if (r.ok) { s.connue = true; if (s.modifie_le === d.modifie_le) s.aEnvoyer = false; }
+        if (r.ok) { s.connue = true; if (s.modifie_le === d.modifie_le) { s.aEnvoyer = false; delete s.retirees; delete s.noteTouchee; if (r.fusion) vuLe = 0; } }
         else if (r.erreur === 'Accès refusé.') { refuse = r.erreur; break; }
-        else s.refus = r.erreur;
+        else if (!debloquer(r, s.semaine_id)) s.refus = r.erreur;
         garder(s);
       } else {
         const r = await appel({ action: 'terminer_semaine', semaine_id: q.id, terminee_le: q.f.le });
-        if (r.ok) q.f.envoyee = true; else if (r.erreur === 'Accès refusé.') { refuse = r.erreur; break; } else q.f.refus = r.erreur;
+        if (r.ok) FINS[q.id].envoyee = true; else if (r.erreur === 'Accès refusé.') { refuse = r.erreur; break; } else if (!debloquer(r, q.id)) FINS[q.id].refus = r.erreur;
         ecrire(MOI + 'fins', FINS);
       }
     }
@@ -146,22 +167,22 @@ function recevoir(r) {
   delete r.ok; D = r; ecrire(MOI + 'programme', D);
   D.seance_realisee.forEach(r => {
     const ici = LOC.get(r.semaine_id + '|' + r.seance_id);
-    if (ici && ici.modifie_le && ici.modifie_le >= r.modifie_le) { if (!ici.connue) { ici.connue = true; garder(ici); } return; }
+    if (ici && (ici.aEnvoyer || (ici.modifie_le && ici.modifie_le >= r.modifie_le))) { /* ce qui attend ici sera réuni par la base */ if (!ici.connue) { ici.connue = true; garder(ici); } return; }
     const cases = {};
     D.serie_realisee.filter(z => z.seance_realisee_id === r.id).forEach(z => cases[z.exercice_prevu_id + '|' + z.numero] = { id: z.id, kg: z.charge_kg, rep: z.repetitions, ok: true, le: z.saisie_le });
     garder({ id: r.id, semaine_id: r.semaine_id, seance_id: r.seance_id, validee_le: r.validee_le, modifie_le: r.modifie_le, note: r.note || '', cases, aEnvoyer: false, connue: true });
   });
   // Le coach a changé le programme pendant que le client saisissait sans réseau : ses séries suivent le même exercice
   LOC.forEach(s => {
-    if (!s.aEnvoyer) return;
+    if (!s.aEnvoyer || s.validee_le) return;
     const w = ligne('semaine', s.semaine_id), seance = ligne('seance', s.seance_id);
     if (!w || !seance) return;
-    const P = prevus(seance, w.numero); let bouge = false;
+    const P = actifs(seance, w.numero); let bouge = false;
     Object.entries(s.cases).forEach(([k, z]) => {
       const [id, n] = k.split('|'), ancien = ligne('exercice_prevu', id);
       if (P.some(p => p.id === id)) return;
       const p = P.find(p => ancien && p.exercice_id === ancien.exercice_id && p.unite === ancien.unite), vers = p && p.id + '|' + n;
-      if (!p || +n > p.series || s.cases[vers]?.ok) return;
+      if (!p || s.cases[vers]?.ok || Object.entries(s.cases).some(([c, y]) => y.ok && c.startsWith(id + '|') && +c.split('|')[1] > p.series)) return;
       s.cases[vers] = z; delete s.cases[k]; bouge = true;
     });
     if (bouge) { delete s.refus; garder(s); planifier(500); }
@@ -204,11 +225,11 @@ function records(s, p) {
   return S.map(z => { if (!z?.ok) return false; const r = (plusLourd(p, z.kg, m.kg) && z.rep >= p.rep_min) || (z.kg === m.kg && z.rep > m.rep); m = mieux(p)(m, z); return r; });
 }
 
-let e = { page: 'seance', n: null, bloc: null, seance: null, corr: false, x: 0, i: 0, champ: 'kg', corrige: false, repos: null, feuille: null, avis: '', exo: null, echauf: false, manque: '' };
+let e = { page: 'seance', n: null, bloc: null, seance: null, corr: false, brouillon: null, x: 0, i: 0, champ: 'kg', corrige: false, repos: null, feuille: null, avis: '', exo: null, echauf: false, manque: '' };
 const bloc = () => ligne('bloc', e.bloc);
 const sem = () => semaine(bloc(), e.n);
 const seance = () => seances(bloc(), e.n).find(s => s.id === e.seance);
-const etat = () => LOC.get(sem().id + '|' + e.seance) || { semaine_id: sem().id, seance_id: e.seance, validee_le: null, note: '', cases: {} };
+const etat = () => (e.corr && e.brouillon) || LOC.get(sem().id + '|' + e.seance) || { semaine_id: sem().id, seance_id: e.seance, validee_le: null, note: '', cases: {} };
 const liste = () => prevus(seance(), e.n);
 const prevu = () => liste()[e.x];
 const prochaine = () => series(etat(), prevu()).findIndex(z => !z.ok);
@@ -216,9 +237,46 @@ const dernier = () => e.x === liste().length - 1;
 const correction = () => !!etat().validee_le;
 const ouverte = () => enCours(bloc())?.numero || Infinity; // numéro de la semaine en cours ; Infinity : bloc terminé
 const enDirect = () => e.n === ouverte() && !correction();
-const modifiable = () => enDirect() || (e.corr && e.n <= ouverte() && ouverte() < Infinity);
+// Un bloc se corrige jusqu'au début du suivant
+const corrigeable = () => { const b = bloc(), w = new Set(blocs().filter(x => x.numero > b.numero).flatMap(semaines).map(x => x.id)); return e.n <= ouverte() && ![...LOC.values()].some(s => w.has(s.semaine_id) && cochees(s)); };
+const modifiable = () => enDirect() || (e.corr && corrigeable());
+function abandonner() {
+  if (e.brouillon?.change) e.avis = 'Correction annulée : ta séance n’a pas changé.';
+  e.corr = false; e.brouillon = null;
+}
+const HEURES = 3600000, dernierLe = s => Object.values(s.cases).filter(z => z.ok).map(z => z.le).sort().at(-1);
+/** La date de validation est celle de l'entraînement, même si le client valide bien plus tard. */
+function dater(s) { const d = dernierLe(s); s.validee_le = d && Date.now() - Date.parse(d) > 3 * HEURES ? d : suivantDe(s.modifie_le); }
+function marquerFinie(w) { if (!FINS[w.id] && !w.terminee_le && finie(w)) { FINS[w.id] = { le: suivantDe(derniereDate(w.id)), envoyee: false }; ecrire(MOI + 'fins', FINS); } }
+/** Toutes les séries cochées, « Valider » oublié : la séance se valide seule après 3 heures. */
+function validerOubliees() {
+  if (!D) return;
+  LOC.forEach(s => {
+    const w = ligne('semaine', s.semaine_id), q = ligne('seance', s.seance_id); if (!w || !q || s.validee_le || !cochees(s)) return;
+    if (Date.now() - Date.parse(dernierLe(s)) < 3 * HEURES || prevus(q, w.numero).some(p => series(s, p).some(z => !z.ok))) return;
+    const l = seances(ligne('bloc', w.bloc_id), w.numero).find(x => x.id === q.id).lettre;
+    dater(s); modifier(s); marquerFinie(w); e.seance = null;
+    e.avis = `Séance ${l} validée automatiquement : toutes tes séries étaient cochées.`;
+  });
+}
+const lundi = t => { const d = new Date(t); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - (d.getDay() + 6) % 7); return d.getTime(); };
+const jours = () => { const L = [...LOC.values()].map(s => s.validee_le).filter(Boolean).sort().at(-1); return L ? (Date.now() - Date.parse(L)) / 864e5 : 0; };
+/** Semaine commencée, puis passée, avec des séances manquantes : le client choisit. */
+function manquantes() {
+  if (!enDirect() || cochees(etat())) return null;
+  const S = seances(bloc(), e.n), M = S.filter(s => !faite(sem(), s)), d = S.map(s => faiteEn(sem(), s)?.validee_le).filter(Boolean).sort().at(-1);
+  return d && lundi(d) < lundi(Date.now()) && lire(MOI + 'rattrape') !== sem().id + lundi(Date.now()) ? M : null;
+}
+/** Une charge ou un nombre de répétitions qui ressemble à une faute de frappe. */
+function douteux(p, z, S) {
+  const refs = [...(derniereFois(p, etat()) || []), ...S.filter(y => y !== z)].filter(y => y?.ok).map(y => y.kg), ref = Math.max(0, ...refs), t = type(p);
+  if (!z.kg && (t === 'total' || t === 'par_haltere')) return `0 kg`;
+  if (ref ? z.kg > ref * 1.6 && z.kg - ref > 10 : z.kg > { total: 400, par_haltere: 60, lest: 100, assistance: 150 }[t]) return `${fr(z.kg)} kg`;
+  return p.unite === 'reps' && z.rep > Math.max(30, p.rep_max * 3) ? `${z.rep} répétitions` : '';
+}
 /** Affiche une séance. Regarder une semaine à venir ou une séance faite ne crée et ne change rien. */
 function choisir(n, id) {
+  abandonner();
   const S = seances(bloc(), n), s = S.find(x => x.id === id) || S.find(x => !faite(semaine(bloc(), n), x)) || S[0];
   Object.assign(e, { page: 'seance', n, seance: s.id, corr: false, repos: null, x: 0 });
   preparer();
@@ -269,10 +327,11 @@ function rangees() {
 /** Le bas de l'écran quand on regarde sans saisir. */
 function dockLecture() {
   const o = ouverte(), l = seance().lettre, c = o < Infinity && semaine(bloc(), o), s = c && seances(bloc(), o).find(x => !faite(c, x));
-  if (!c) return '<p>Ce bloc est terminé.</p><button class="principal" data-a="bilan">Voir le bilan</button>';
+  const corriger = corrigeable() ? `<div class="nav"><button data-a="corriger">${correction() ? 'Corriger' : 'Remplir'} la séance ${l}</button></div>` : '';
+  if (!c) return `<p>Ce bloc est terminé.</p><button class="principal" data-a="bilan">Voir le bilan</button>${corriger}`;
   const aller = `<button class="principal" data-a="maintenant">${e.n === o ? `Aller à la séance ${s.lettre}` : `Aller à la semaine ${o}, séance ${s.lettre}`}</button>`;
   if (e.n > o) return `<p class="doux">La semaine ${e.n} s’ouvrira quand la semaine ${e.n - 1} sera finie.</p>${aller}`;
-  return `<p>${correction() ? `Séance ${l} faite` : `Séance ${l} non validée`}</p>${aller}<div class="nav"><button data-a="corriger">${correction() ? 'Corriger' : 'Remplir'} la séance ${l}</button></div>`;
+  return `<p>${correction() ? `Séance ${l} faite` : `Séance ${l} non validée`}</p>${aller}${corriger}`;
 }
 
 const PAGES = {
@@ -281,7 +340,8 @@ const PAGES = {
       : refuse ? ['Lien non reconnu', 'Demande un nouveau lien à ton coach.', 'Réessayer']
       : horsLigne ? ['Pas de réseau', 'La première ouverture a besoin d’internet. Ensuite, l’application marche sans réseau.', 'Réessayer']
       : D ? ['Ton programme arrive', 'Il apparaîtra ici dès que ton coach l’aura publié.', 'Actualiser'] : ['Chargement de tes séances', 'Quelques secondes.', ''];
-    return `<div class="ecran"><div class="attente" role="status"><h1>${t}</h1><p class="doux">${p}</p>${b ? `<button class="principal" data-a="charger">${b}</button>` : ''}</div></div>`;
+    const coller = !CODE || refuse ? `<label for="collage">Ou colle ce lien ici</label><input id="collage" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…">${e.manque ? `<p>${e.manque}</p>` : ''}<button class="${CODE ? 'second' : 'principal'}" data-a="coller">Ouvrir mes séances</button>` : '';
+    return `<div class="ecran"><div class="attente"><h1>${t}</h1><p class="doux">${p}</p>${coller}${b ? `<button class="principal" data-a="charger">${b}</button>` : ''}</div></div>`;
   },
   seance() {
     const p = prevu(), s = etat(), S = series(s, p), h = derniereFois(p, s), cor = correction(), mod = modifiable(), avenir = e.n > ouverte(), fini = prochaine() < 0 && !e.corrige && !cor, R = records(s, p), L = liste();
@@ -309,8 +369,11 @@ const PAGES = {
       ${S.map((z, i) => `<tr class="${z.ok ? 'ok' : ''} ${R[i] ? 'rec' : ''} ${e.neuve === i ? 'neuf' : ''}"><td>${i + 1}${R[i] ? '<span class="record">Record</span>' : ''}</td><td>${h?.[i] ? `${fr(h[i].kg)} × ${h[i].rep}` : ''}</td>
         ${!mod ? `<td class="lu">${z.ok ? fr(z.kg) : '–'}</td><td class="lu">${z.ok ? z.rep : '–'}</td><td>${z.ok ? `<i class="fait" role="img" aria-label="Oui">${COCHE}</i>` : 'Non'}</td></tr>` : ['kg', 'rep'].map(c => `<td><button class="val ${z[c] === null ? 'vide' : ''} ${!e.repos && !fini && i === e.i && c === e.champ ? 'sel' : ''}" data-a="cellule" data-i="${i}" data-c="${c}" aria-label="Série ${i + 1}, ${c === 'kg' ? 'charge' : 'répétitions'} : ${z[c] === null ? 'à remplir' : fr(z[c])}. Modifier">${z[c] === null ? '–' : fr(z[c])}</button></td>`).join('') + `<td><button class="coche" data-a="cocher" data-i="${i}" aria-pressed="${z.ok}" aria-label="Valider la série ${i + 1}">${COCHE}</button></td></tr>`}`).join('')}</tbody></table>`}`;
     const reste = enDirect() || e.n === ouverte(), alerte = pleine || refuse || [...LOC.values()].some(x => x.refus);
-    return `<div class="ecran">${rangees()}${avisHtml()}${alerte ? envoiHtml() : ''}
-      ${!faites && enDirect() ? `<details ${e.echauf ? 'open' : ''}><summary>Échauffement ${BAS}</summary><p>5 minutes de cardio doux, puis 2 séries légères du premier exercice. Rien à noter.</p><p>Une douleur ? Arrête l’exercice et écris-moi sur WhatsApp.</p></details>` : ''}
+    const M = manquantes(), arret = enDirect() && !faites && jours() >= 14 ? `Ta dernière séance date de ${Math.floor(jours() / 7)} semaines. Reprends plus léger aujourd’hui, puis remonte progressivement.` : '';
+    const carte = M ? `<div class="avis"><p><b>Il te reste ${M.length > 1 ? 'les séances' : 'la séance'} ${M.map(s => s.lettre).join(' et ')} de la semaine ${e.n}.</b></p>${arret ? `<p>${arret}</p>` : ''}<button class="principal" data-a="rattraper">Rattraper la séance ${M[0].lettre}</button><button class="second" data-a="finSemaine">${e.n < semaines(bloc()).length ? `Passer à la semaine ${e.n + 1}` : 'Terminer le bloc'}</button></div>`
+      : arret ? `<p class="avis">${arret}</p>` : e.corr && cor ? `<p class="avis ligne"><span>Correction en cours</span><button data-a="annuler">Annuler</button></p>` : '';
+    return `<div class="ecran">${rangees()}${avisHtml()}${carte}${alerte ? envoiHtml() : ''}
+      ${!faites && !M && enDirect() ? `<details ${e.echauf ? 'open' : ''}><summary>Échauffement ${BAS}</summary><p>5 minutes de cardio doux, puis 2 séries légères du premier exercice. Rien à noter.</p><p>Une douleur ? Arrête l’exercice et écris-moi sur WhatsApp.</p></details>` : ''}
       <h1 class="cache">Séance ${seance().lettre}, semaine ${e.n}</h1>${L.map((q, k) => `<section class="${k === e.x ? 'ouvert' : ''}">${tete(q, k)}${k === e.x ? corps : ''}</section>`).join('')}
       <div class="bas">${installer ? '<button class="lien" data-a="installer">Installer l’application</button>' : ''}${reste ? '<button class="lien" data-a="feuille" data-f="semaine">Terminer ma semaine</button>' : ''}${alerte ? '' : envoiHtml()}</div></div><div class="dock">${dock}</div>${onglets('seances')}`;
   },
@@ -375,9 +438,10 @@ function courbe({ p, P }) {
     <details class="semaine-detail" ${e.voir ? 'open' : ''}><summary>Voir chaque semaine ${BAS}</summary><ul class="lignes">${P.slice().reverse().map(q => `<li class="rang"><span>${plusieurs ? `Bloc ${q.b.numero}, semaine` : 'Semaine'} ${q.w.numero}</span><span>${serie(p, q.z)}${q.rec ? '<small class="record">Record</small>' : ''}</span></li>`).join('')}</ul></details>`;
 }
 const FEUILLES = {
+  doute: () => { const p = prevu(), z = series(etat(), p)[e.doute]; return [`${douteux(p, z, series(etat(), p)) || 'Cette valeur'}, c’est bien ça ?`, z.kg ? 'Vérifie le chiffre avant de valider.' : 'Indique la charge affichée sur la machine ou sur les poids.', '<button class="principal" data-a="rectifier">Modifier</button><button class="second" data-a="confirmer">Oui, c’est ça</button>']; },
   images: () => { const x = prevu().exercice_id; return [esc(exercice(prevu()).nom), `<span class="agrandies"><img src="${image(x, 1)}" alt="">Départ<img src="${image(x, 2)}" alt="">Arrivée</span>`, '<button class="principal" data-a="fermer">Fermer</button>']; },
   rir: () => { const r = prevu().rir, s = prevu().unite === 'secondes'; return [s ? 'Jusqu’où tenir' : 'Répétitions en réserve (RIR)', s ? (r ? 'Arrête quand tu pourrais encore tenir quelques secondes avec une position propre.' : 'Tiens jusqu’à la dernière seconde avec une position propre.') : r ? `Arrête quand tu pourrais encore en faire ${r} propre${r > 1 ? 's' : ''}.` : 'Continue jusqu’à la dernière répétition propre.', '<button class="principal" data-a="fermer">J’ai compris</button>']; },
-  semaine: () => { const N = semaines(bloc()).length; return ['Terminer ta semaine ?', `Il te reste : ${seances(bloc(), e.n).filter(s => !faite(sem(), s)).map(s => 'séance ' + s.lettre).join(', ')}. ${e.n < N ? `La semaine ${e.n + 1} s’ouvrira.` : 'Ton bloc sera terminé et ne sera plus modifiable.'}`, '<button class="principal" data-a="finSemaine">Terminer ma semaine</button><button class="lien" data-a="fermer">Annuler</button>']; }
+  semaine: () => { const N = semaines(bloc()).length; return ['Terminer ta semaine ?', `Il te reste : ${seances(bloc(), e.n).filter(s => !faite(sem(), s)).map(s => 'séance ' + s.lettre).join(', ')}. ${e.n < N ? `La semaine ${e.n + 1} s’ouvrira.` : 'Ton bloc sera terminé.'}`, '<button class="principal" data-a="finSemaine">Terminer ma semaine</button><button class="lien" data-a="fermer">Annuler</button>']; }
 };
 
 let pageAvant = '', etatDit = '';
@@ -389,7 +453,7 @@ function dire() {
   if (m) annonce.textContent = m === annonce.textContent ? m + '\u00a0' : m;
 }
 function rendre() {
-  if (!CODE || !D || !blocs().length) { app.innerHTML = PAGES.attente(); return; }
+  if (!CODE || !D || !blocs().length) { app.innerHTML = PAGES.attente(); dire(); return; }
   cadrer();
   const f = document.activeElement, d = app.contains(f) && f.dataset.a ? f.dataset : null;
   const garde = d ? Object.entries(d).map(([k, v]) => `[data-${k}="${v}"]`).join('') : null;
@@ -454,11 +518,16 @@ function changer(v) {
 const agir = {
   seances: () => { if (e.page === 'seance') maintenant(); else e.page = 'seance'; }, maintenant,
   semaine: d => { if (+d.n !== e.n) choisir(+d.n, +d.n === ouverte() ? null : e.seance); }, seance: d => { if (d.s !== e.seance) choisir(e.n, d.s); },
-  corriger: () => { e.corr = true; preparer(); if (correction()) { e.x = 0; placer(); } },
-  bilan: () => { e.page = 'bilan'; }, blocSuivant: () => { e.bloc = blocs().find(x => x.numero > bloc().numero).id; choisir(enCours(bloc())?.numero || 1); },
+  corriger: () => { e.corr = true; e.brouillon = correction() ? structuredClone(etat()) : null; preparer(); if (correction()) { e.x = 0; placer(); } },
+  annuler: () => { abandonner(); e.avis ||= 'Correction annulée.'; e.x = 0; placer(); },
+  rattraper: () => { const s = manquantes()?.[0]; ecrire(MOI + 'rattrape', sem().id + lundi(Date.now())); choisir(e.n, s?.id); },
+  coller: () => { const m = app.querySelector('#collage').value.match(/[0-9a-f]{64}/); if (!m) { e.manque = 'Ce lien est incomplet. Copie-le en entier depuis le message de ton coach.'; return; } ecrire('code', m[0]); location.reload(); },
+  confirmer: () => { const p = prevu(), z = series(etat(), p)[e.doute]; e.sur = [p.id, z.kg, z.rep].join(); e.feuille = null; agir.cocher({ i: e.doute }); },
+  rectifier: () => { const z = series(etat(), prevu())[e.doute]; e.feuille = null; e.i = e.doute; e.champ = z.rep > 30 && z.kg ? 'rep' : 'kg'; e.corrige = e.ecrire = true; },
+  bilan: () => { abandonner(); e.page = 'bilan'; }, blocSuivant: () => { e.bloc = blocs().find(x => x.numero > bloc().numero).id; choisir(enCours(bloc())?.numero || 1); },
   charger: () => { refuse = ''; horsLigne = false; vuLe = 0; synchroniser(); },
   installer: async () => { const i = installer; installer = null; await i.prompt(); },
-  progres: () => { e.page = 'progres'; e.voir = false; e.repos = null; },
+  progres: () => { abandonner(); e.page = 'progres'; e.voir = false; e.repos = null; },
   aller: d => { const x = e.x + +d.d; if (x >= liste().length) { e.page = 'fin'; e.repos = null; } else ouvrirExo(x); },
   ouvrir: d => { if (+d.i !== e.x) ouvrirExo(+d.i); }, finir: () => agir.aller({ d: liste().length }),
   suite: () => { const reste = liste().map((p, k) => series(etat(), p).some(z => !z.ok) ? k : -1).filter(k => k >= 0), k = reste.find(k => k > e.x) ?? reste[0]; k === undefined ? agir.finir() : ouvrirExo(k); },
@@ -466,14 +535,17 @@ const agir = {
   valider: () => {
     const s = etat(), cor = correction(), n = e.n, l = seance().lettre, avant = finie(sem());
     if (!cochees(s)) return;
-    if (!cor) s.validee_le = suivantDe(s.modifie_le);
-    modifier(s); planifier(100); e.page = 'seance'; e.corr = false; e.x = 0; placer();
+    if (s === e.brouillon) { e.brouillon = null; delete s.change; } // la correction devient la séance
+    if (!cor) dater(s);
+    modifier(s); marquerFinie(sem()); planifier(100); e.page = 'seance'; e.corr = false; e.x = 0; placer();
     e.avis = cor ? `Séance ${l} corrigée.` : `Séance ${l} validée.`;
     if (avant || !finie(sem())) return;
     if (enCours(bloc())) e.avis += ` Semaine ${n} finie, la semaine ${n + 1} est ouverte.`; else e.page = 'bilan';
   },
   finSemaine: () => {
-    const n = e.n; FINS[sem().id] = { le: suivantDe([...LOC.values()].map(s => s.modifie_le || '').sort().at(-1)), envoyee: false }; ecrire(MOI + 'fins', FINS);
+    const n = e.n;
+    seances(bloc(), n).forEach(q => { const s = faiteEn(sem(), q); if (s && !s.validee_le && cochees(s)) { dater(s); modifier(s); } }); // une séance entamée compte
+    FINS[sem().id] = { le: suivantDe([...LOC.values()].map(s => s.modifie_le || '').sort().at(-1)), envoyee: false }; ecrire(MOI + 'fins', FINS);
     e.feuille = null; planifier(100);
     if (enCours(bloc())) { choisir(n + 1); e.avis = `Semaine ${n} finie. La semaine ${n + 1} est ouverte.`; } else e.page = 'bilan';
   },
@@ -481,10 +553,12 @@ const agir = {
   pas: d => { const v = series(etat(), prevu())[e.i][e.champ], kg = e.champ === 'kg', pas = kg ? pasKg(prevu()) : prevu().unite === 'secondes' ? 5 : 1; changer(v === null ? (kg ? pas : prevu().rep_min) : v + +d.d * pas); },
   cellule: d => { e.ecrire = !e.repos && e.i === +d.i && e.champ === d.c && !!app.querySelector('#champ'); e.repos = null; e.i = +d.i; e.champ = d.c; e.corrige = true; e.manque = ''; },
   cocher: d => {
-    const i = +d.i, s = etat(), z = series(s, prevu())[i];
-    if (z.ok) { z.ok = false; z.touche = true; e.repos = null; modifier(s); return placer(); }
+    const i = +d.i, s = etat(), S = series(s, prevu()), z = S[i], k = cle(prevu(), i);
+    if (z.ok) { s.retirees = [...new Set([...(s.retirees || []), k])]; z.ok = false; z.touche = true; e.repos = null; modifier(s); return placer(); }
     if (z.kg === null || z.rep === null) { e.repos = null; e.i = i; e.champ = z.kg === null ? 'kg' : 'rep'; e.corrige = true; e.manque = z.kg === null ? `Indique la charge de la série ${i + 1}.` : `Indique tes ${nomRep(prevu()).toLowerCase()}, série ${i + 1}.`; return; }
-    z.ok = true; z.touche = true; z.le = new Date().toISOString(); e.echauf = false; modifier(s); placer(); e.montrer = true; e.neuve = i;
+    if (e.sur !== [prevu().id, z.kg, z.rep].join() && douteux(prevu(), z, S)) { e.repos = null; e.doute = i; e.feuille = 'doute'; return; }
+    s.retirees = (s.retirees || []).filter(x => x !== k);
+    z.ok = true; z.touche = true; z.le = correction() ? z.le || s.validee_le : new Date().toISOString(); /* corriger ne change pas la date */ e.echauf = false; modifier(s); placer(); e.montrer = true; e.neuve = i;
     const r = prevu().repos_s; e.dit = `Série ${i + 1} validée.${records(s, prevu())[i] ? ' Record.' : ''}${enDirect() && r ? ` Repos ${duree(r)}.` : ''}`;
     if (enDirect() && r) e.repos = { fin: Date.now() + r * 1000, total: r, reste: r };
   },
@@ -501,7 +575,7 @@ app.addEventListener('toggle', ev => { if (ev.target.matches('.semaine-detail'))
 app.addEventListener('focusin', ev => { if (ev.target.id === 'champ') ev.target.select(); });
 app.addEventListener('input', ev => {
   if (ev.target.id === 'champ') { const l = longueur(ev.target.value); ev.target.style.setProperty('--l', l * .62 + 'em'); ev.target.closest('.regle').classList.toggle('long', l > 3.4); }
-  if (ev.target.id === 'note') { const s = etat(); s.note = ev.target.value; modifier(s); } });
+  if (ev.target.id === 'note') { const s = etat(); s.note = ev.target.value; s.noteTouchee = true; modifier(s); } });
 app.addEventListener('change', ev => {
   if (ev.target.id === 'exo') { e.exo = ev.target.value; e.voir = false; rendre(); app.querySelector('#exo').focus(); return; }
   if (ev.target.id !== 'champ') return;
@@ -519,7 +593,9 @@ addEventListener('beforeinstallprompt', ev => { ev.preventDefault(); installer =
 addEventListener('online', synchroniser);
 addEventListener('hashchange', () => location.reload()); // un nouveau lien ouvert dans la même page
 addEventListener('storage', ev => { if (ev.key?.startsWith(PRE + MOI) && !ev.key.endsWith(':ici')) { charger(); actualiser(); } }); // application ouverte deux fois
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tic(); eveil(); synchroniser(); } else if (enAttente()) synchroniser(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tic(); eveil(); if (!e.corr) { validerOubliees(); actualiser(); } synchroniser(); } else if (enAttente()) synchroniser(); });
 if (CODE) navigator.storage?.persist?.();
 navigator.serviceWorker?.register('sw.js').catch(() => {});
-charger(); reprendre(); setInterval(tic, 250); rendre(); synchroniser();
+charger();
+LOC.forEach(s => delete s.refus); Object.values(FINS).forEach(f => delete f.refus); // chaque ouverture redonne sa chance à ce qui avait été refusé
+reprendre(); validerOubliees(); setInterval(tic, 250); rendre(); synchroniser();
